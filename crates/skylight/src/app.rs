@@ -148,6 +148,8 @@ enum Timer {
     Pet,
     /// The pet comes by in a card of its own.
     Visit,
+    /// Music stayed paused past the transition grace window.
+    Cover,
 }
 
 pub struct App {
@@ -256,6 +258,8 @@ pub struct App {
     extras_right: Extras,
     /// The island has had a look once.
     dressed: bool,
+    /// Dynamic outline/light accent and pause-grace state from album artwork.
+    cover: CoverState,
     battery: Option<(u8, bool)>,
     /// Line between the two sides of a card, and how long it was drawn.
     seam: Layer,
@@ -567,6 +571,7 @@ impl App {
             extras,
             extras_right,
             dressed: false,
+            cover: CoverState::default(),
             battery: None,
             events: sources::connect(host.waker(&windows)),
             player: media::start((60.0 * windows.scale) as u32, (26.0 * windows.scale) as u32, config.favourite.clone()),
@@ -2092,8 +2097,11 @@ impl App {
         self.mind.play(track.as_ref().is_some_and(|t| t.playing), Instant::now());
         let Some(track) = track else {
             self.state.set_live(Kind::Music, false);
+            let step = self.cover.on_track(None);
+            self.apply_cover_step(step, true)?;
             return self.refresh();
         };
+        let cover_step = self.cover.on_track(Some(&track));
         let (playing, key, public) = (track.playing, lyrics_key(&track), track.public);
         let known = self.views.music.as_ref().is_some_and(|m| lyrics_key(m.track()) == key);
         if self.config.lyrics && track.public && !known && track.length > 0.0 && !track.artist.is_empty() {
@@ -2121,7 +2129,20 @@ impl App {
         } else {
             self.start(Timer::Rest, REST);
         }
+        self.apply_cover_step(cover_step, true)?;
         self.refresh()
+    }
+
+    fn apply_cover_step(&mut self, (changed, timer): (bool, CoverTimer), animate: bool) -> Result<()> {
+        match timer {
+            CoverTimer::Keep => {}
+            CoverTimer::Start => self.start(Timer::Cover, COVER_GRACE),
+            CoverTimer::Stop => self.stop(Timer::Cover),
+        }
+        if changed && self.config.cover_colours && self.studio_draft.is_none() {
+            self.apply_line(animate)?;
+        }
+        Ok(())
     }
 
     fn rest(&mut self, resting: bool) {
@@ -2510,6 +2531,10 @@ impl App {
                 self.rest(true);
                 self.refresh()?;
             }
+        } else if id == Timer::Cover as usize {
+            self.stop(Timer::Cover);
+            let changed = self.cover.on_grace_expired();
+            self.apply_cover_step((changed, CoverTimer::Keep), true)?;
         } else if id == Timer::Cross as usize {
             self.stop(Timer::Cross);
             if let Some(view) = &mut self.views.todo {
@@ -2690,6 +2715,71 @@ fn moves(config: &Config) -> bool {
         Motion::On => true,
         Motion::Off => false,
     }
+}
+
+/// Matches `media::GRACE` so brief pauses or buffering during track transitions
+/// do not flicker back to the theme's own outline/light colour.
+const COVER_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverTimer {
+    Keep,
+    Start,
+    Stop,
+}
+
+/// Tracks the dynamic cover accent across track changes and brief pauses.
+#[derive(Default)]
+struct CoverState {
+    accent: Option<(f32, f32, f32)>,
+    grace: bool,
+}
+
+impl CoverState {
+    /// Updates state for a new media snapshot. Returns `(accent_changed, timer_action)`.
+    fn on_track(&mut self, track: Option<&media::Track>) -> (bool, CoverTimer) {
+        let Some(track) = track else {
+            return (self.clear(), CoverTimer::Stop);
+        };
+        let Some(art) = track.art.as_ref() else {
+            return (self.clear(), CoverTimer::Stop);
+        };
+        if track.playing {
+            self.grace = false;
+            let changed = self.accent != Some(art.accent);
+            self.accent = Some(art.accent);
+            return (changed, CoverTimer::Stop);
+        }
+        // Temporarily paused/stopped with artwork present: hold the current
+        // colour briefly so track transitions do not flicker through theme.line.
+        if self.accent.is_some() {
+            if self.grace {
+                (false, CoverTimer::Keep)
+            } else {
+                self.grace = true;
+                (false, CoverTimer::Start)
+            }
+        } else {
+            (false, CoverTimer::Stop)
+        }
+    }
+
+    fn on_grace_expired(&mut self) -> bool {
+        self.clear()
+    }
+
+    fn clear(&mut self) -> bool {
+        self.grace = false;
+        self.accent.take().is_some()
+    }
+}
+
+/// Resolves the runtime outline/light colour without mutating the saved theme.
+fn effective_line(enabled: bool, accent: Option<(f32, f32, f32)>, paper: bool, fallback: [u8; 3]) -> [u8; 3] {
+    if !enabled {
+        return fallback;
+    }
+    accent.and_then(|a| crate::theme::cover_line(a, paper)).unwrap_or(fallback)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3030,5 +3120,76 @@ mod tests {
         assert_eq!(q.len(), GITHUB_QUEUE_CAP);
         assert_eq!(q.front().unwrap().pr_id, "m5");
         assert_eq!(q.back().unwrap().pr_id, "m24");
+    }
+
+    #[test]
+    fn cover_colours_follow_playing_artwork_and_restore_theme_line() {
+        let theme_line = [25, 120, 220];
+        let art = |accent| Some(Arc::new(media::Art { pixels: vec![0; 4], side: 1, accent }));
+        let red_accent = (0.95, 0.20, 0.25);
+        let blue_accent = (0.20, 0.60, 0.95);
+        let mut cover = CoverState::default();
+
+        // Initially no track -> falls back to theme line.
+        assert_eq!(cover.on_track(None), (false, CoverTimer::Stop));
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), theme_line);
+
+        // Track playing with artwork -> uses cover colour when enabled, theme line when disabled.
+        let song_red = media::Track::sample(true, art(red_accent));
+        assert_eq!(cover.on_track(Some(&song_red)), (true, CoverTimer::Stop));
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), [242, 51, 64]);
+        assert_eq!(effective_line(false, cover.accent, false, theme_line), theme_line);
+
+        // Ordinary refresh with identical artwork does not trigger an update.
+        assert_eq!(cover.on_track(Some(&song_red)), (false, CoverTimer::Stop));
+
+        // Brief pause during track transition holds the previous colour and starts grace timer.
+        let paused_red = media::Track::sample(false, art(red_accent));
+        assert_eq!(cover.on_track(Some(&paused_red)), (false, CoverTimer::Start));
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), [242, 51, 64]);
+
+        // Repeated paused updates keep the existing grace timer without resetting it.
+        assert_eq!(cover.on_track(Some(&paused_red)), (false, CoverTimer::Keep));
+
+        // Next track arrives before grace expires -> stops timer and transitions directly to new colour.
+        let song_blue = media::Track::sample(true, art(blue_accent));
+        assert_eq!(cover.on_track(Some(&song_blue)), (true, CoverTimer::Stop));
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), [51, 153, 242]);
+
+        // Persistent pause expires grace timer -> restores theme line.
+        let paused_blue = media::Track::sample(false, art(blue_accent));
+        assert_eq!(cover.on_track(Some(&paused_blue)), (false, CoverTimer::Start));
+        assert!(cover.on_grace_expired());
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), theme_line);
+
+        // Already paused on startup with artwork stays on theme line.
+        assert_eq!(cover.on_track(Some(&paused_red)), (false, CoverTimer::Stop));
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), theme_line);
+
+        // Resume restores cover colour.
+        assert_eq!(cover.on_track(Some(&song_red)), (true, CoverTimer::Stop));
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), [242, 51, 64]);
+
+        // Track with missing artwork clears immediately (no grace hold).
+        let no_art = media::Track::sample(true, None);
+        assert_eq!(cover.on_track(Some(&no_art)), (true, CoverTimer::Stop));
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), theme_line);
+
+        // Even while paused in grace, switching to a track without artwork clears immediately.
+        assert_eq!(cover.on_track(Some(&song_red)), (true, CoverTimer::Stop));
+        assert_eq!(cover.on_track(Some(&paused_red)), (false, CoverTimer::Start));
+        let paused_no_art = media::Track::sample(false, None);
+        assert_eq!(cover.on_track(Some(&paused_no_art)), (true, CoverTimer::Stop));
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), theme_line);
+
+        // Player disappearing / stopped (None) clears immediately.
+        assert_eq!(cover.on_track(Some(&song_red)), (true, CoverTimer::Stop));
+        assert_eq!(cover.on_track(None), (true, CoverTimer::Stop));
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), theme_line);
+
+        // Greyscale cover fallback restores theme line.
+        let grey = media::Track::sample(true, art((1.0, 1.0, 1.0)));
+        assert_eq!(cover.on_track(Some(&grey)), (true, CoverTimer::Stop));
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), theme_line);
     }
 }

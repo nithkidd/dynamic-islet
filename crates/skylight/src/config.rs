@@ -120,6 +120,8 @@ pub struct Config {
     pub theme: Theme,
     /// Stable ID of the active custom theme, or None when using a built-in preset.
     pub active_custom: Option<String>,
+    /// Take the island outline and light colour from the playing song's album cover.
+    pub cover_colours: bool,
     /// Hangs from the edge of the screen instead of floating below it.
     pub notch: bool,
     /// In the notch style on a Mac with a camera housing, the closed bar has a
@@ -264,7 +266,7 @@ fn take_over(old: &Path, new: &Path) -> std::io::Result<()> {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { theme: Theme::default(), active_custom: None, notch: false, notch_split: false, split_long: false, settings_black: 100, fullscreen: false,
+        Self { theme: Theme::default(), active_custom: None, cover_colours: false, notch: false, notch_split: false, split_long: false, settings_black: 100, fullscreen: false,
             // A Mac keeps the island below the camera or the menu bar, where an
             // app window is nearly always under it.
             hide: if cfg!(target_os = "macos") { Hide::Off } else { Hide::Apps }, edge: true, alerts: true, motion: Motion::Windows, stretchy: true, single: true, power: true, devices: true, low: 20, memory: Memory::Open, pet: None, pet_names: vec![], visits: true, visit_minutes: 45, visit_done: false, visit_notice: false,
@@ -532,6 +534,7 @@ impl Config {
                 "theme_tree" => c.theme.tree = on,
                 "theme_ribbon" => c.theme.ribbon = on,
                 "theme_angel" => c.theme.angel = on,
+                "cover_colours" => c.cover_colours = on,
                 "theme_kit" => c.theme.kit = Kit::ALL.into_iter().find(|k| kit_name(*k) == value),
                 "notch" => c.notch = on,
                 "notch_split" => c.notch_split = on,
@@ -689,6 +692,8 @@ impl Config {
              theme_ribbon = {}\n\
              # Wings at the sides, with a pearly inside.\n\
              theme_angel = {}\n\
+             # Take the outline and light colour from the playing song's album cover.\n\
+             cover_colours = {}\n\
              # Size of the corners, and their style: round, cut, slash, backslash, sharp, hex or bracket.\n\
              theme_corners = {}\n\
              theme_corner_style = {}\n\
@@ -742,7 +747,7 @@ impl Config {
                 Back::Glass => "glass",
                 Back::Picture => "picture",
             },
-            hex(t.tint), t.cover, t.blur, t.vivid, t.edge, t.shine, hex(t.line), t.pen, yes(t.snow), yes(t.tree), yes(t.ribbon), yes(t.angel), t.round, corner_name(t.corner),
+            hex(t.tint), t.cover, t.blur, t.vivid, t.edge, t.shine, hex(t.line), t.pen, yes(t.snow), yes(t.tree), yes(t.ribbon), yes(t.angel), yes(self.cover_colours), t.round, corner_name(t.corner),
             t.kit.map_or("", kit_name),
             t.kept.map_or(String::new(), |(corner, size)| format!("{} {size}", corner_name(corner))),
             pictures,
@@ -1284,7 +1289,7 @@ fn look_text((name, (thing, tone)): &(String, (Thing, Tone))) -> String {
 
 fn valid_value(key: &str, value: &str) -> bool {
     const BOOLS: &[&str] = &[
-        "theme_snow", "theme_tree", "notch", "notch_split", "split_long", "show_in_fullscreen", "stretchy", "swipe_moves_one",
+        "theme_snow", "theme_tree", "cover_colours", "notch", "notch_split", "split_long", "show_in_fullscreen", "stretchy", "swipe_moves_one",
         "top_edge", "alerts_while_hidden", "power_alerts", "bluetooth_alerts", "hide_when_idle", "wide", "lyrics", "lyrics_beside",
         "replies", "private", "connect_ai_tool", "logged_ai_tool", "third_ai_tool", "third_ai_tool_commands", "usage",
         "start_with_windows", "usage_percent", "calls", "voice_chat_offered", "pause_music_on_break", "focus_on_island",
@@ -1364,6 +1369,7 @@ mod tests {
                 ..Default::default()
             },
             active_custom: Some("ct-42".into()),
+            cover_colours: true,
             notch: true,
             notch_split: true,
             split_long: true,
@@ -2413,5 +2419,29 @@ mod tests {
         drop(send);
         handle.join().unwrap();
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cover_colours_defaults_off_persists_and_preserves_theme_line() {
+        let mut cfg = Config::default();
+        assert!(!cfg.cover_colours);
+        cfg.theme.line = [12, 34, 56];
+        let text = cfg.text();
+        assert!(text.contains("cover_colours = no\n"));
+        assert!(text.contains("theme_line_colour = #0c2238\n"));
+
+        cfg.cover_colours = true;
+        let saved = cfg.text();
+        assert!(saved.contains("cover_colours = yes\n"));
+        assert!(saved.contains("theme_line_colour = #0c2238\n"));
+
+        let parsed = Config::parse(&saved);
+        assert!(parsed.cover_colours);
+        assert_eq!(parsed.theme.line, [12, 34, 56]);
+
+        // Invalid boolean value must not overwrite existing state.
+        let mut invalid = saved.replace("cover_colours = yes", "cover_colours = maybe");
+        invalid.push('\n');
+        assert!(!Config::parse(&invalid).cover_colours);
     }
 }

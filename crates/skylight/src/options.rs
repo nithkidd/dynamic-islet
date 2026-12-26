@@ -362,6 +362,12 @@ impl App {
                 items.push(slide(tr("Hue"), "\u{b0}", (0, 360), (line * 360.0).round() as u32, Slide::LineHue));
                 items.push(slide(tr("Richness"), "%", (0, 100), (rich * 100.0).round() as u32, Slide::LineRich));
                 items.push(slide(tr("Light from above"), "%", (0, 100), t.shine, Slide::Shine));
+                items.push(on(
+                    tr("Colours from album cover"),
+                    c.cover_colours,
+                    Pick::CoverColours,
+                    tr("Follows the current song's cover on the outline and light"),
+                ));
             }
             Page::Extras => {
                 items.push(Item::Head(tr("Christmas")));
@@ -1336,6 +1342,7 @@ impl App {
             Pick::Edge => c.edge ^= true,
             Pick::Alerts => c.alerts ^= true,
             Pick::Stretchy => c.stretchy ^= true,
+            Pick::CoverColours => c.cover_colours ^= true,
             Pick::Pet(pet) => c.pet = pet,
             Pick::Visits => c.visits ^= true,
             Pick::VisitDone => c.visit_done ^= true,
@@ -1609,6 +1616,8 @@ impl App {
         }
         if now.theme != before.theme || now.notch != before.notch || now.private != before.private {
             self.dress()?;
+        } else if now.cover_colours != before.cover_colours {
+            self.apply_line(true)?;
         }
         if now.fullscreen != before.fullscreen {
             self.windows.show(!self.unseen());
@@ -1848,9 +1857,9 @@ impl App {
             (Back::Picture, Some((_, aspect))) => Under::Picture(&self.picture, *aspect),
             _ => Under::Nothing,
         };
-        self.main.dress(&self.ui, &theme, self.config.notch, under)?;
+        self.main.dress(&self.ui, &self.island_theme(theme.clone()), self.config.notch, under)?;
         // Too small for decorations.
-        self.bubble.dress(&self.ui, &Theme { snow: false, tree: false, ribbon: false, angel: false, ..theme }, false, under)?;
+        self.bubble.dress(&self.ui, &self.island_theme(Theme { snow: false, tree: false, ribbon: false, angel: false, ..theme }), false, under)?;
         if let Some(size) = self.seen.as_ref().map(|s| s.real) {
             self.main.seen(size)?;
             self.bubble.seen(size)?;
@@ -1862,6 +1871,26 @@ impl App {
             self.repaint()?;
         }
         self.watch();
+        Ok(())
+    }
+
+    /// Returns `theme` with its outline/light line temporarily overridden by
+    /// the playing song's album cover when enabled and not editing a draft.
+    pub(super) fn island_theme(&self, mut theme: Theme) -> Theme {
+        if self.studio_draft.is_none() {
+            let paper = theme.paper() && self.windows.camera().is_none();
+            theme.line = effective_line(self.config.cover_colours, self.cover.accent, paper, theme.line);
+        }
+        theme
+    }
+
+    /// Updates only the island outline and light colour in place.
+    pub(super) fn apply_line(&mut self, animate: bool) -> Result<()> {
+        let theme = self.island_theme(self.shown_theme());
+        self.main.set_line(&self.ui, &theme, animate)?;
+        self.bubble.set_line(&self.ui, &Theme { snow: false, tree: false, ribbon: false, angel: false, ..theme }, animate)?;
+        #[cfg(windows)]
+        self.polish(false)?;
         Ok(())
     }
 
@@ -1889,7 +1918,7 @@ impl App {
     /// behind them did.
     #[cfg(windows)]
     pub(super) fn polish(&mut self, fresh: bool) -> Result<()> {
-        let theme = self.shown_theme();
+        let theme = self.island_theme(self.shown_theme());
         let Some(pane) = self.pane.as_ref().filter(|_| theme.back == Back::Glass) else { return Ok(()) };
         self.main.polish(&self.ui, pane, &theme, fresh)?;
         self.bubble.polish(&self.ui, pane, &theme, fresh)

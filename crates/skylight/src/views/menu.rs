@@ -176,6 +176,8 @@ pub enum Pick {
     Edge,
     Alerts,
     Stretchy,
+    /// Toggle taking the island outline and light colour from the album cover.
+    CoverColours,
     /// Another pet, or none.
     Pet(Option<Animal>),
     Visits,
