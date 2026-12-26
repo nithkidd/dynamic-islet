@@ -307,18 +307,24 @@ pub fn cover_line(of: (f32, f32, f32), paper: bool) -> Option<[u8; 3]> {
     Some([byte(adjusted.0), byte(adjusted.1), byte(adjusted.2)])
 }
 
-/// Subtle blend strength for dynamic album-cover background tinting.
-/// Kept conservative so dark themes stay rich, paper themes stay soft,
-/// and text/artwork remain the clear visual focus.
-const COVER_TINT_DARK: f32 = 0.11;
-const COVER_TINT_PAPER: f32 = 0.07;
+/// Default blend strength (percent) for dynamic album-cover background tinting.
+pub const COVER_TINT_DEFAULT: u32 = 20;
 
-/// Blends a subtle amount of the cover's validated accent colour into `base`.
+/// Blends `strength` percent (clamped to `0..=100`) of the cover's validated
+/// accent colour into `base`:
+/// - `0` returns `None` (caller keeps the original theme background unchanged).
+/// - `50` produces an equal blend between `base` and the album accent.
+/// - `100` produces the solid album-derived accent colour.
+///
 /// Returns `None` when the cover carries no valid colour (white, black,
 /// greyscale, very low saturation, or non-finite values).
-pub fn cover_tint(of: (f32, f32, f32), base: [u8; 3], paper: bool) -> Option<[u8; 3]> {
+pub fn cover_tint(of: (f32, f32, f32), base: [u8; 3], strength: u32, paper: bool) -> Option<[u8; 3]> {
+    let strength = strength.min(100);
+    if strength == 0 {
+        return None;
+    }
     let accent = cover_line(of, paper)?;
-    let mix = if paper { COVER_TINT_PAPER } else { COVER_TINT_DARK };
+    let mix = strength as f32 / 100.0;
     let blend = |b: u8, a: u8| (b as f32 + (a as f32 - b as f32) * mix).round().clamp(0.0, 255.0) as u8;
     Some([blend(base[0], accent[0]), blend(base[1], accent[1]), blend(base[2], accent[2])])
 }
@@ -676,50 +682,58 @@ mod tests {
         ] {
             assert_eq!(cover_line(none_case, false), None, "{none_case:?}");
             assert_eq!(cover_line(none_case, true), None, "{none_case:?} (paper)");
-            assert_eq!(cover_tint(none_case, [0, 0, 0], false), None, "tint {none_case:?}");
-            assert_eq!(cover_tint(none_case, PAPER, true), None, "paper tint {none_case:?}");
+            assert_eq!(cover_tint(none_case, [0, 0, 0], COVER_TINT_DEFAULT, false), None, "tint {none_case:?}");
+            assert_eq!(cover_tint(none_case, PAPER, COVER_TINT_DEFAULT, true), None, "paper tint {none_case:?}");
         }
     }
 
     #[test]
-    fn cover_tint_is_subtle_preserves_readability_and_falls_back() {
-        let lum_of = |c: [u8; 3]| relative_luminance(rgb(c));
-        let samples = [
-            (0.95, 0.18, 0.18), // red
-            (0.18, 0.45, 0.95), // blue
-            (0.15, 0.85, 0.40), // green
-            (0.65, 0.20, 0.95), // purple
-            (0.95, 0.55, 0.15), // orange
-            (0.95, 0.95, 0.15), // bright yellow
+    fn cover_tint_interpolates_from_zero_to_solid_accent_and_falls_back() {
+        assert_eq!(COVER_TINT_DEFAULT, 20);
+        let red_sample = (0.95, 0.18, 0.18);
+        let red_accent = cover_line(red_sample, false).unwrap();
+        let black = [0, 0, 0];
+        let slate = [30, 30, 33];
+
+        // 0% keeps the original background unchanged.
+        assert_eq!(cover_tint(red_sample, black, 0, false), None);
+        assert_eq!(cover_tint(red_sample, slate, 0, false), None);
+        assert_eq!(cover_tint(red_sample, PAPER, 0, true), None);
+
+        // 20% applies a subtle album-derived tint while staying restrained.
+        assert_eq!(cover_tint(red_sample, black, 20, false), Some([48, 9, 9]));
+        let slate_20 = cover_tint(red_sample, slate, 20, false).unwrap();
+        assert_ne!(slate_20, slate);
+        assert_ne!(slate_20, red_accent);
+
+        // 50% produces an equal midpoint blend between base and album accent.
+        assert_eq!(cover_tint(red_sample, black, 50, false), Some([121, 23, 23]));
+        let expected_mid = [
+            ((slate[0] as f32 + red_accent[0] as f32) * 0.5).round() as u8,
+            ((slate[1] as f32 + red_accent[1] as f32) * 0.5).round() as u8,
+            ((slate[2] as f32 + red_accent[2] as f32) * 0.5).round() as u8,
         ];
+        assert_eq!(cover_tint(red_sample, slate, 50, false), Some(expected_mid));
 
-        // Dark themes receive a subtle undertone while keeping strong white-text contrast.
-        for base in [[0, 0, 0], [30, 30, 33], [10, 18, 48]] {
-            for sample in samples {
-                let tinted = cover_tint(sample, base, false).unwrap();
-                assert_ne!(tinted, base, "tint should be visible on {base:?} for {sample:?}");
-                let max_delta = base.iter().zip(tinted.iter()).map(|(b, t)| b.abs_diff(*t)).max().unwrap();
-                assert!(max_delta <= 30, "dark tint too strong: {base:?} -> {tinted:?} (max_delta={max_delta})");
-                assert!(contrast_ratio(1.0, lum_of(tinted)) >= 12.0, "white text contrast too low on {tinted:?}");
-            }
-        }
+        // 100% produces the solid album-derived accent colour (and values > 100 clamp to 100).
+        assert_eq!(cover_tint(red_sample, black, 100, false), Some(red_accent));
+        assert_eq!(cover_tint(red_sample, slate, 100, false), Some(red_accent));
+        assert_eq!(cover_tint(red_sample, slate, 150, false), Some(red_accent));
 
-        // Paper themes (Ribbon, Angel) stay soft, keep Angel's light() threshold, and keep dark text crisp.
-        let dark_text_lum = lum_of([32, 32, 32]);
-        for sample in samples {
-            let tinted = cover_tint(sample, PAPER, true).unwrap();
-            assert_ne!(tinted, PAPER, "paper tint should be visible for {sample:?}");
-            let max_delta = PAPER.iter().zip(tinted.iter()).map(|(b, t)| b.abs_diff(*t)).max().unwrap();
-            assert!(max_delta <= 20, "paper tint too strong: {PAPER:?} -> {tinted:?} (max_delta={max_delta})");
-            let sum = (tinted[0] as f32 + tinted[1] as f32 + tinted[2] as f32) / 255.0;
-            assert!(sum >= 2.4, "Angel light() threshold violated for {sample:?} -> {tinted:?} (sum={sum})");
-            assert!(contrast_ratio(lum_of(tinted), dark_text_lum) >= 12.0, "dark text contrast too low on {tinted:?}");
-        }
+        // Paper themes interpolate smoothly from PAPER to the paper-adjusted accent.
+        let paper_accent = cover_line(red_sample, true).unwrap();
+        let paper_20 = cover_tint(red_sample, PAPER, 20, true).unwrap();
+        let paper_50 = cover_tint(red_sample, PAPER, 50, true).unwrap();
+        assert_ne!(paper_20, PAPER);
+        assert_ne!(paper_20, paper_50);
+        assert_eq!(cover_tint(red_sample, PAPER, 100, true), Some(paper_accent));
+        // Red channel changes monotonically as intensity rises.
+        assert!(paper_20[1] > paper_50[1] && paper_50[1] > paper_accent[1]);
 
         // Invalid, greyscale, white, black, and low-saturation covers return None.
         for none_case in [(1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (0.5, 0.5, 0.5), (0.92, 0.90, 0.90), (f32::NAN, 0.2, 0.3)] {
-            assert_eq!(cover_tint(none_case, [0, 0, 0], false), None);
-            assert_eq!(cover_tint(none_case, PAPER, true), None);
+            assert_eq!(cover_tint(none_case, black, 20, false), None);
+            assert_eq!(cover_tint(none_case, PAPER, 100, true), None);
         }
     }
 }

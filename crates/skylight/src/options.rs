@@ -374,6 +374,9 @@ impl App {
                     Pick::CoverTint,
                     tr("Tint the island background using the album cover's colours."),
                 ));
+                if c.cover_tint {
+                    items.push(slide(tr("Tint intensity"), "%", (0, 100), c.cover_tint_strength, Slide::CoverTintStrength));
+                }
             }
             Page::Extras => {
                 items.push(Item::Head(tr("Christmas")));
@@ -1256,6 +1259,7 @@ impl App {
                 let slot = c.theme.slot();
                 match what {
                     Slide::Cover => c.theme.cover = to,
+                    Slide::CoverTintStrength => c.cover_tint_strength = to.min(100),
                     Slide::Blur => c.theme.blur = to,
                     Slide::Vivid => c.theme.vivid = to,
                     Slide::Edge => c.theme.edge = to,
@@ -1625,6 +1629,8 @@ impl App {
             self.dress()?;
         } else if now.cover_colours != before.cover_colours || now.cover_tint != before.cover_tint {
             self.apply_line(true)?;
+        } else if now.cover_tint_strength != before.cover_tint_strength {
+            self.apply_line(false)?;
         }
         if now.fullscreen != before.fullscreen {
             self.windows.show(!self.unseen());
@@ -1891,7 +1897,7 @@ impl App {
         if self.studio_draft.is_none() {
             let paper = theme.paper() && self.windows.camera().is_none();
             theme.line = effective_line(self.config.cover_colours, self.cover.accent, paper, theme.line);
-            fill = effective_tint(self.config.cover_colours, self.config.cover_tint, self.cover.accent, paper, theme.tint);
+            fill = effective_tint(self.config.cover_colours, self.config.cover_tint, self.config.cover_tint_strength, self.cover.accent, paper, theme.tint);
         }
         (theme, fill)
     }
@@ -2162,7 +2168,7 @@ fn apply_custom_slide(draft: &mut CustomTheme, shades: &mut [(f32, f32, f32); 2]
             };
             draft.line = from_hsv(shade.0, shade.1, shade.2);
         }
-        Slide::Low | Slide::Work | Slide::Rest | Slide::Visits | Slide::Black | Slide::Plugin(_) => {}
+        Slide::CoverTintStrength | Slide::Low | Slide::Work | Slide::Rest | Slide::Visits | Slide::Black | Slide::Plugin(_) => {}
     }
 }
 

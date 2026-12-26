@@ -66,6 +66,8 @@ pub enum CustomFlag {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Slide {
     Cover,
+    /// Strength of the dynamic album-cover background tint, 0–100%.
+    CoverTintStrength,
     Blur,
     Vivid,
     Edge,
