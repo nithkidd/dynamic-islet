@@ -2,17 +2,23 @@
 //! the island hangs from the top and is centred horizontally.
 
 pub mod ai;
+pub mod calendar;
 pub mod call;
 #[cfg_attr(windows, path = "../windows/views/clock.rs")]
 #[cfg_attr(target_os = "macos", path = "../mac/views/clock.rs")]
 #[cfg_attr(target_os = "linux", path = "../linux/views/clock.rs")]
 mod clock;
+mod command;
+pub mod clips;
 pub mod connect;
 pub mod device;
 pub mod draft;
+pub mod due;
+pub mod edit;
 pub mod extras;
 pub mod focus;
 pub mod guide;
+pub mod history;
 pub mod lyrics;
 pub mod mascot;
 pub mod memory;
@@ -24,8 +30,10 @@ pub mod parts;
 pub mod pet;
 pub mod play;
 pub mod plugin;
+pub mod reminder;
 pub mod run;
 pub mod status;
+mod telling;
 pub mod tick;
 pub mod todo;
 pub mod touch;
@@ -85,6 +93,8 @@ pub enum Form {
     /// The small pill spread round a camera, from one canvas x to another:
     /// what it has on the left at one end, the rest at the other.
     Wings(f32, f32),
+    /// As high as the small pill, with a line about what a tool does.
+    Step,
     Expanded,
 }
 

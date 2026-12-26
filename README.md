@@ -25,12 +25,14 @@ when you point at it, and gets out of the way of your windows.
 ## Features
 
 - **Music:** controls, synced lyrics, every player in one place, and a volume for each app.
-- **AI tools:** usage limits, sessions and replies. Answer questions and permission requests from the island.
+- **AI tools:** usage limits, sessions, replies and what they are doing. Answer questions and permission requests from the island.
 - **Builds and tests:** put `sky` in front of a command to see when it passes or fails.
 - **Calls:** time, volume and mute while your microphone is in use, and who is talking.
 - **Alerts:** battery, low memory, Bluetooth devices that move as they connect, with the battery of each earbud and the case, and notifications from the apps you pick.
 - **Focus timer:** work and break rounds, which can pause your music.
-- **To-do:** a short list for today, with tasks that come back every day.
+- **To-do:** a short list for today, with tasks that come back every day, and reminders at a time you choose.
+- **Calendar:** the month at a glance, one click from the date on the bar.
+- **Clipboard:** the last texts, links and pictures you copied, to copy again, pin, search or drag into another app.
 - **Plugins:** browse cards that others made, or [make your own](docs/plugins.md) in any language.
 - **Your bar:** add the time, date, battery, tasks left and your own emoji or picture.
 - **Your look:** sixteen themes, among them Ribbon, Angel, Christmas, a snow globe with a tree and lights, and Edgerunners, Spider-Man and
@@ -145,7 +147,8 @@ The [user guide](docs/guide.md) has the rest.
 
 **AI tools.** Replies of finished sessions, questions, and commands waiting for your permission, go from the
 tool to the island on this PC only. What you write back goes only to the tool you answer. All of it
-is kept in memory, never saved. Prompts and account tokens are never passed on. Settings can turn reply text off, or hide
+is kept in memory, never saved. Prompts and account tokens are never passed on. Of what a tool is doing, only the kind of step and
+the name of the file are passed on, never the command, the search or the whole path. Settings can turn that or reply text off, or hide
 the island from screen sharing (not on Linux).
 
 **Voice chat.** The voice chat app tells the island who is in your channel and who is talking. This is
@@ -156,6 +159,12 @@ encrypted.
 
 While the second step of its setup guide is open, coming back to the settings window looks at the
 clipboard once for an app ID, which is a long number. Anything else is ignored and never kept.
+
+**Clipboard.** Off by default. While its card is on, Skylight keeps the last 50 texts, links and pictures you copied, up to
+32 MB, in memory only. They are gone when it closes or you turn the card off. What a password manager marks as
+secret is not read, but not every app marks its secrets. Files are left out. Only if you turn on **Save pinned ones** are
+those you pinned saved, unencrypted, in the folder `clipboard` beside the settings. Turning that off deletes them, and **Clear
+everything** deletes all there is. Nothing is sent anywhere.
 
 **Glass.** The island looks at the part of the screen behind it. That picture is blurred, kept
 in memory only, and replaced many times a second. On Linux its GNOME extension hands it that

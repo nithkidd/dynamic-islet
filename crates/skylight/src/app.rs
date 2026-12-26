@@ -25,6 +25,9 @@ use crate::views::pet::{self, Pet};
 use crate::views::plugin::Plugins;
 use crate::views::run::Runs;
 use crate::views::status::{Status, StatusView};
+use crate::views::calendar::Calendar;
+use crate::views::reminder::Reminder;
+use crate::views::clips::{Clips, Want};
 use crate::views::todo::Todo;
 use crate::views::extras::{self, Extras, Part};
 use crate::views::visit::{self, Visit};
@@ -68,6 +71,8 @@ const KEYED: Duration = Duration::from_secs(6);
 const ALERT: Duration = Duration::from_secs(5);
 /// A new version is worth a longer look, as it has a question.
 const OFFER: Duration = Duration::from_secs(10);
+/// A task that is due, which may take a moment to notice.
+const REMIND: Duration = Duration::from_secs(20);
 const CONNECT: Duration = Duration::from_secs(30);
 /// Chargers and headsets say less.
 const BRIEF: Duration = Duration::from_millis(3600);
@@ -150,6 +155,12 @@ enum Timer {
     Visit,
     /// Music stayed paused past the transition grace window.
     Cover,
+    /// The next task of the to-do is due.
+    Remind,
+    /// Whether something was copied, where the system does not say.
+    Clips,
+    /// What is told about an AI tool changes, or is over.
+    Step,
 }
 
 pub struct App {
@@ -187,6 +198,8 @@ pub struct App {
     /// The keyboard is ours, and the window that had it before.
     keys: Option<os::Before>,
     pressed: bool,
+    /// Something is on its way into another app, so the pointer is not ours.
+    dragging: bool,
     /// The current press already did something, so its release must not.
     spent: bool,
     fullscreen: bool,
@@ -307,6 +320,9 @@ struct Views {
     connect: Option<Connect>,
     focus: Option<Focus>,
     todo: Option<Todo>,
+    calendar: Option<Calendar>,
+    reminder: Option<Reminder>,
+    clips: Option<Clips>,
     status: Option<StatusView>,
     memory: Option<Memory>,
     plugins: Option<Plugins>,
@@ -318,7 +334,7 @@ struct Views {
 impl Views {
     /// Every view there is.
     fn all(&mut self) -> impl Iterator<Item = &mut dyn Activity> {
-        let all: [Option<&mut dyn Activity>; 15] = [
+        let all: [Option<&mut dyn Activity>; 18] = [
             self.connect.as_mut().map(|v| v as _),
             self.music.as_mut().map(|v| v as _),
             self.ai.as_mut().map(|v| v as _),
@@ -328,6 +344,9 @@ impl Views {
             self.runs.as_mut().map(|v| v as _),
             self.focus.as_mut().map(|v| v as _),
             self.todo.as_mut().map(|v| v as _),
+            self.calendar.as_mut().map(|v| v as _),
+            self.reminder.as_mut().map(|v| v as _),
+            self.clips.as_mut().map(|v| v as _),
             self.status.as_mut().map(|v| v as _),
             self.memory.as_mut().map(|v| v as _),
             self.plugins.as_mut().map(|v| v as _),
@@ -351,6 +370,9 @@ impl Views {
             Kind::Connect => self.connect.as_mut().map(|v| v as _),
             Kind::Focus => self.focus.as_mut().map(|v| v as _),
             Kind::Todo => self.todo.as_mut().map(|v| v as _),
+            Kind::Calendar => self.calendar.as_mut().map(|v| v as _),
+            Kind::Reminder => self.reminder.as_mut().map(|v| v as _),
+            Kind::Clips => self.clips.as_mut().map(|v| v as _),
             Kind::Status => self.status.as_mut().map(|v| v as _),
             Kind::Memory => self.memory.as_mut().map(|v| v as _),
             Kind::Plugin => self.plugins.as_mut().map(|v| v as _),
@@ -408,6 +430,13 @@ pub fn run() -> Result<()> {
         a.state.set_ready(Kind::Focus, a.config.focus_card);
         a.views.todo = Todo::new(&a.ui, &a.main, &a.bubble).ok();
         a.state.set_ready(Kind::Todo, a.config.todo_card);
+        a.views.calendar = Calendar::new(&a.ui, &a.main, &a.bubble).ok();
+        a.state.set_ready(Kind::Calendar, a.config.calendar_card);
+        // Also tells what was due while the computer was off.
+        a.plan()?;
+        if a.config.clip_card {
+            a.watch_clips()?;
+        }
         a.battery = power::read().map(power::Reading::level);
         a.load_icon();
         a.clock();
@@ -438,7 +467,7 @@ pub fn run() -> Result<()> {
                 }
                 // If this fails, the switch in settings stays off and says why
                 // when clicked.
-                let _ = connect::renew(tool, a.config.commands);
+                let _ = connect::renew(tool, a.extra());
             } else if on && found {
                 a.pending.push(connect::Pending { tool, trouble: None });
             }
@@ -599,6 +628,7 @@ impl App {
             hover: false,
             keys: None,
             pressed: false,
+            dragging: false,
             spent: false,
             fullscreen: false,
             pull: Pull::default(),
@@ -725,16 +755,19 @@ impl App {
         CANVAS.0 - music - ai - self.pet_room() - (GAP + ball + GAP) * 2.0
     }
 
-    /// Whether `x`, from the left end of the closed bar, is on the tasks count.
-    fn on_tasks(&mut self, view: View, x: f32) -> bool {
-        if !self.split() {
-            return self.extras.on_tasks(x);
-        }
-        if self.pad(view) == 0.0 {
-            return false;
-        }
-        let right = self.size(view).0 - self.den(view) - self.extras_right.width();
-        self.extras.on_tasks(x) || self.extras_right.on_tasks(x - right)
+    /// The card of the date or the tasks count, when `x`, from the left end of
+    /// the closed bar, is on one of them.
+    fn on_extras(&mut self, view: View, x: f32) -> Option<Kind> {
+        let kind = if !self.split() {
+            self.extras.under(x)
+        } else if self.pad(view) == 0.0 {
+            None
+        } else {
+            let right = self.size(view).0 - self.den(view) - self.extras_right.width();
+            self.extras.under(x).or_else(|| self.extras_right.under(x - right))
+        };
+        // The date can be there without its card.
+        kind.filter(|k| *k != Kind::Calendar || self.config.calendar_card)
     }
 
     /// Widths of the music and AI parts of the wide bar.
@@ -801,7 +834,7 @@ impl App {
         let split = self.split();
         let wanted = match view {
             _ if self.pet.is_none() => false,
-            View::Compact { .. } => true,
+            View::Compact { .. } | View::Step { .. } => true,
             View::Bar { .. } => split || self.extras.width() > 0.0 || self.parts(view) != (0.0, 0.0),
             View::Idle => split && !self.state.quiet,
             _ => false,
@@ -903,6 +936,7 @@ impl App {
             View::Idle if self.state.quiet => (IDLE.0, 0.0),
             View::Idle => IDLE,
             View::Compact { main, .. } => self.views.get(main).map_or(IDLE, |a| a.size(Form::Compact)),
+            View::Step { .. } => self.views.ai.as_ref().map_or(IDLE, |a| a.size(Form::Step)),
             View::Bar { .. } => {
                 let (music, ai) = self.parts(view);
                 // Split round a camera, they are counted in its two sides.
@@ -936,6 +970,7 @@ impl App {
         // A question or a piece of news takes the whole card.
         let news = self.views.ai.as_ref().is_some_and(Ai::has_news);
         self.state.paired = split && self.state.sides() == (true, true) && !news;
+        self.follow_steps();
         self.extras()?;
         // Split, they are part of the two sides, not a length of their own.
         let own = if split { 0.0 } else { self.extras.width() };
@@ -982,6 +1017,7 @@ impl App {
                 View::Hidden | View::Idle => (None, None),
                 View::Compact { main, bubble } => (Some((main, Form::Compact)), bubble),
                 View::Expanded(kind) => (Some((kind, Form::Expanded)), None),
+                View::Step { bubble } => (Some((Kind::Ai, Form::Step)), bubble),
                 View::Bar { bubble, .. } => (None, bubble),
             };
             // Split and short, each side is half of the small pill, or with one
@@ -999,7 +1035,7 @@ impl App {
                 }
                 _ => (Form::Bar(first), Form::Bar(second)),
             };
-            for kind in [Kind::Music, Kind::Ai, Kind::Notice, Kind::Call, Kind::Run, Kind::Connect, Kind::Focus, Kind::Todo, Kind::Status, Kind::Memory, Kind::Plugin, Kind::Pet, Kind::Update, Kind::Menu] {
+            for kind in [Kind::Music, Kind::Ai, Kind::Notice, Kind::Call, Kind::Run, Kind::Connect, Kind::Focus, Kind::Todo, Kind::Calendar, Kind::Clips, Kind::Status, Kind::Memory, Kind::Plugin, Kind::Pet, Kind::Reminder, Kind::Update, Kind::Menu] {
                 if let Some(a) = self.views.get(kind) {
                     let form = match (view, kind) {
                         (View::Bar { music: true, .. }, Kind::Music) => music_part,
@@ -1034,13 +1070,14 @@ impl App {
         self.seam.show(&self.ui, halves)?;
 
         let open = matches!(view, View::Expanded(_));
+        let telling = matches!(view, View::Step { .. });
         // Split and closed, everything is in the row of the camera. Else it is
-        // below it.
-        let beside = split && !open;
+        // below it, as is a line of text, which cannot be split.
+        let beside = split && !open && !telling;
         let lift = if beside { (row(below) - PILL) / 2.0 } else { below };
         self.main.lower(&self.ui, lift)?;
         // The views stay in the middle of what the pet leaves them.
-        self.main.shift(&self.ui, if split { 0.0 } else { -den / 2.0 })?;
+        self.main.shift(&self.ui, if split && !telling { 0.0 } else { -den / 2.0 })?;
         self.bubble.hang(&self.ui, if beside { 0.0 } else { below })?;
         self.bubble.lower(&self.ui, if beside { lift } else { 0.0 })?;
         // Under the camera the closed bar keeps the pill's round, though the
@@ -1070,7 +1107,8 @@ impl App {
         self.start_x = start;
         if !open {
             self.rested = size.0;
-            if size.1 > 0.0 {
+            // A line that is there for a moment does not count as its width.
+            if size.1 > 0.0 && !telling {
                 self.usual = size.0;
             }
         }
@@ -1098,9 +1136,9 @@ impl App {
             self.geared = geared;
             self.gear.show(&self.ui, geared)?;
         }
-        let out = geared || matches!(view, View::Compact { bubble: Some(_), .. } | View::Bar { bubble: Some(_), .. });
+        let out = geared || matches!(view, View::Compact { bubble: Some(_), .. } | View::Bar { bubble: Some(_), .. } | View::Step { bubble: Some(_) });
         let long = match view {
-            View::Compact { bubble: Some(kind), .. } | View::Bar { bubble: Some(kind), .. } => {
+            View::Compact { bubble: Some(kind), .. } | View::Bar { bubble: Some(kind), .. } | View::Step { bubble: Some(kind) } => {
                 self.views.get(kind).map_or(PILL, |a| a.ball())
             }
             _ => PILL,
@@ -1125,7 +1163,7 @@ impl App {
 
         let from = left(wide) + shift;
         let bar = match view {
-            View::Compact { .. } | View::Bar { .. } => true,
+            View::Compact { .. } | View::Bar { .. } | View::Step { .. } => true,
             View::Idle => !self.state.quiet,
             _ => false,
         };
@@ -1405,6 +1443,20 @@ impl App {
                         self.bubble.seen(real)?;
                     }
                 }
+                Event::Clip(clip) => {
+                    // It may have been on its way when this was switched off.
+                    if let Some(view) = self.views.clips.as_mut().filter(|_| self.config.clip_card) {
+                        view.add(&self.ui, *clip)?;
+                        self.clips_changed()?;
+                    }
+                }
+                Event::Dropped => self.dropped()?,
+                Event::Pins(saved) => {
+                    if let Some(view) = &mut self.views.clips {
+                        view.saved(&self.ui, saved)?;
+                        self.clips_changed()?;
+                    }
+                }
                 Event::Update(news) => self.update_news(news)?,
                 Event::Volume => {
                     if let Some(m) = &self.views.music {
@@ -1424,9 +1476,15 @@ impl App {
         if let ai::Update::Activity(a) = &mut update {
             a.reply = a.reply.take().filter(|_| self.config.replies);
         }
+        if let ai::Update::Step(_, step) = &mut update {
+            if !self.config.step_files {
+                step.hide_file();
+            }
+        }
         if self.views.ai.is_none() {
             let mut view = Ai::new(&self.ui, &self.main, &self.bubble)?;
             view.numbers = self.config.numbers;
+            view.steps = self.config.steps;
             self.views.ai = Some(view);
         }
         let Some(view) = &mut self.views.ai else { return Ok(()) };
@@ -1461,6 +1519,18 @@ impl App {
         self.refresh()
     }
 
+    /// Whether the closed island tells of a step now, and when to look again.
+    fn follow_steps(&mut self) {
+        // Over a window in the way only if alerts may do that too.
+        let hidden = self.unseen() || (self.state.away() && !self.config.alerts);
+        let wait = self.views.ai.as_ref().and_then(Ai::telling_for);
+        self.state.telling = !hidden && self.views.ai.as_ref().is_some_and(Ai::telling);
+        match wait {
+            Some(wait) => self.start(Timer::Step, wait + Duration::from_millis(10)),
+            None => self.stop(Timer::Step),
+        }
+    }
+
     fn wanted(&self, tool: usize) -> bool {
         tool_wanted(&self.config, tool)
     }
@@ -1484,6 +1554,7 @@ impl App {
 
     fn typing(&self) -> bool {
         self.views.ai.as_ref().is_some_and(Ai::typing) || self.views.todo.as_ref().is_some_and(Todo::typing)
+            || self.views.clips.as_ref().is_some_and(Clips::typing)
     }
 
     fn typed(&mut self, unit: u16) -> Result<()> {
@@ -1494,6 +1565,19 @@ impl App {
                 }
             }
             // A task more makes the card taller.
+            return self.refresh();
+        }
+        if let Some(view) = self.views.clips.as_mut().filter(|v| v.typing()) {
+            if view.key(&self.ui, unit)? {
+                if let Some(text) = window::clipboard(self.windows.input) {
+                    view.paste(&self.ui, &text)?;
+                }
+            }
+            self.clip_wanted();
+            if !self.typing() && !self.hover {
+                // Long enough to see that it was copied.
+                self.start(Timer::Close, CLOSE);
+            }
             return self.refresh();
         }
         let Some(view) = &mut self.views.ai else { return Ok(()) };
@@ -1521,10 +1605,71 @@ impl App {
         if let Some(view) = self.views.todo.as_mut().filter(|v| v.typing()) {
             view.stop_typing(&self.ui)?;
         }
+        if let Some(view) = self.views.clips.as_mut().filter(|v| v.typing()) {
+            view.stop_typing(&self.ui)?;
+        }
         if !self.hover {
             self.start(Timer::Close, CLOSE);
         }
         self.refresh()
+    }
+
+    /// Starts to list what is copied, as the user switched that on.
+    fn watch_clips(&mut self) -> Result<()> {
+        if self.views.clips.is_none() {
+            self.views.clips = Some(Clips::new(&self.ui, &self.main, &self.bubble)?);
+        }
+        if let Some(view) = self.views.clips.as_mut().filter(|_| self.config.clip_save) {
+            view.save_pins(true);
+        }
+        self.state.set_ready(Kind::Clips, true);
+        sources::clips::watch();
+        if let Some(every) = sources::clips::LOOKS {
+            self.start(Timer::Clips, every);
+        }
+        Ok(())
+    }
+
+    /// Stops that and forgets them all. Saved ones stay saved.
+    fn unwatch_clips(&mut self) -> Result<()> {
+        sources::clips::unwatch();
+        self.stop(Timer::Clips);
+        self.state.set_ready(Kind::Clips, false);
+        // Closes it, should it be open.
+        self.state.set_live(Kind::Clips, false);
+        self.views.clips.as_mut().map_or(Ok(()), |v| v.forget(&self.ui))
+    }
+
+    /// The card may be taller or shorter now.
+    fn clips_changed(&mut self) -> Result<()> {
+        if self.state.view() == View::Expanded(Kind::Clips) { self.refresh() } else { Ok(()) }
+    }
+
+    /// Does what was asked for on that card.
+    fn clip_wanted(&mut self) {
+        match self.views.clips.as_mut().and_then(Clips::take) {
+            Some(Want::Copy(what)) => sources::clips::put(self.windows.input, &what),
+            Some(Want::Drag(what)) => self.dragging = crate::drag::start(self.windows.input, &what),
+            None => {}
+        }
+    }
+
+    /// What was dragged out is let go, wherever that was.
+    fn dropped(&mut self) -> Result<()> {
+        self.dragging = false;
+        self.unpress()?;
+        self.left_island()
+    }
+
+    /// Forgets that the button was held, which others are told of now.
+    fn unpress(&mut self) -> Result<()> {
+        (self.pressed, self.spent, self.press) = (false, false, None);
+        #[cfg(target_os = "linux")]
+        os::let_go();
+        match self.views.clips.as_ref().and_then(|v| v.bead()) {
+            Some(bead) => bead.let_go(&self.ui),
+            None => Ok(()),
+        }
     }
 
     fn ask(&mut self, ask: ai::Ask) -> Result<()> {
@@ -1945,7 +2090,12 @@ impl App {
 
     fn key(&mut self, id: usize) -> Result<()> {
         let kind = match id {
-            1 if matches!(self.state.view(), View::Expanded(_)) => {
+            4 if !self.config.clip_card => return Ok(()),
+            // The same key closes it again.
+            1 | 4 if match self.state.view() {
+                View::Expanded(kind) => id == 1 || kind == Kind::Clips,
+                _ => false,
+            } => {
                 self.state.close();
                 self.state.peek(false);
                 return self.end_alert();
@@ -1960,6 +2110,11 @@ impl App {
                 let _ = self.player.send(media::Command::ShowNext);
                 self.views.music.as_ref().map(|_| Kind::Music)
             }
+            4 => {
+                self.state.reveal();
+                self.state.peek(true);
+                Some(Kind::Clips)
+            }
             _ => {
                 let _ = self.player.send(media::Command::Toggle);
                 return Ok(());
@@ -1967,6 +2122,12 @@ impl App {
         };
         if let Some(kind) = kind {
             self.state.open(kind);
+        }
+        // A question that waits for an answer stays in front.
+        if id == 4 && self.state.view() == View::Expanded(Kind::Clips) {
+            if let Some(view) = &mut self.views.clips {
+                view.search(&self.ui)?;
+            }
         }
         // Closes by itself unless the pointer is on it by then.
         self.start(Timer::Close, KEYED);
@@ -2027,9 +2188,78 @@ impl App {
         self.refresh()
     }
 
+    /// Sets the one timer for the task that is due next, and tells the calendar
+    /// which days have one.
+    fn plan(&mut self) -> Result<()> {
+        let todo = self.views.todo.as_ref().filter(|_| self.config.todo_card);
+        let (next, marks) = todo.map_or((None, vec![]), |t| (t.next(), t.marks()));
+        if let Some(view) = &mut self.views.calendar {
+            view.mark(&self.ui, marks)?;
+        }
+        match next {
+            // For one that is far away it wakes in between and waits again.
+            Some(at) => self.start(Timer::Remind, Duration::from_secs((at - ai::now()).clamp(1, 12 * 3600) as u64)),
+            None => self.stop(Timer::Remind),
+        }
+        Ok(())
+    }
+
+    /// Tells of the tasks that are due.
+    fn remind(&mut self) -> Result<()> {
+        self.stop(Timer::Remind);
+        let next = self.views.todo.as_ref().filter(|_| self.config.todo_card).and_then(Todo::next);
+        if next.is_none_or(|at| at > ai::now()) {
+            self.plan()?;
+            // One may still wait from when it could not be seen.
+            let waits = self.views.reminder.as_ref().is_some_and(Reminder::any);
+            let free = waits && self.can_remind() && !matches!(self.state.view(), View::Expanded(_));
+            return if free { self.alert(Kind::Reminder) } else { Ok(()) };
+        }
+        // The minute timer comes back here.
+        if !self.can_remind() {
+            return Ok(());
+        }
+        let Some(todo) = &mut self.views.todo else { return Ok(()) };
+        let told = todo.ring(&self.ui)?;
+        self.plan()?;
+        if told.is_empty() {
+            return Ok(());
+        }
+        if self.views.reminder.is_none() {
+            self.views.reminder = Some(Reminder::new(&self.ui, &self.main)?);
+        }
+        if let Some(view) = &mut self.views.reminder {
+            view.add(&self.ui, told)?;
+        }
+        self.alert(Kind::Reminder)
+    }
+
+    /// "Done" or "Later" was pressed. The next one follows, if there is one.
+    fn reminded(&mut self, id: u32, done: bool) -> Result<()> {
+        if let Some(todo) = &mut self.views.todo {
+            todo.answer(&self.ui, id, done)?;
+        }
+        self.plan()?;
+        self.end_alert()
+    }
+
+    /// Not where nobody would see it. Then it waits.
+    fn can_remind(&self) -> bool {
+        !self.unseen() && (self.config.alerts || !self.gone())
+    }
+
+    fn reminding(&self) -> bool {
+        self.state.view() == View::Expanded(Kind::Reminder)
+    }
+
     /// Ends an alert and whatever it was showing.
     fn end_alert(&mut self) -> Result<()> {
         self.stop(Timer::Alert);
+        if self.reminding() {
+            if let Some(view) = &mut self.views.reminder {
+                view.next(&self.ui)?;
+            }
+        }
         self.state.alert_over();
         if let Some(view) = &mut self.views.ai {
             view.announce(&self.ui, None)?;
@@ -2041,6 +2271,10 @@ impl App {
 
     /// Shows an alert that had to wait, unless it is out of date.
     fn next_alert(&mut self) -> Result<()> {
+        if !self.reminding() && self.can_remind() && self.views.reminder.as_ref().is_some_and(Reminder::any) {
+            self.later.retain(|k| *k != Kind::Reminder);
+            return self.alert(Kind::Reminder);
+        }
         if let Some(next) = self.views.status.as_mut().and_then(StatusView::next) {
             return self.status(next);
         }
@@ -2060,6 +2294,8 @@ impl App {
             let current = match kind {
                 // It comes another time.
                 Kind::Pet => false,
+                // Came first already.
+                Kind::Reminder => false,
                 Kind::Run => self.views.runs.as_ref().is_some_and(Runs::live),
                 Kind::Connect => !self.pending.is_empty(),
                 Kind::Ai => self.views.ai.as_ref().is_some_and(Ai::has_news),
@@ -2171,13 +2407,16 @@ impl App {
     fn under(&mut self, x: f32) -> Option<Kind> {
         let view = self.state.view();
         let beyond = x > self.size(view).0 + GAP / 2.0;
-        if matches!(view, View::Bar { .. }) && self.on_tasks(view, x) {
-            return Some(Kind::Todo);
+        if matches!(view, View::Bar { .. }) {
+            if let Some(kind) = self.on_extras(view, x) {
+                return Some(kind);
+            }
         }
         let den = self.den(view);
         match view {
-            View::Compact { bubble: Some(kind), .. } | View::Bar { bubble: Some(kind), .. } if beyond => Some(kind),
+            View::Compact { bubble: Some(kind), .. } | View::Bar { bubble: Some(kind), .. } | View::Step { bubble: Some(kind) } if beyond => Some(kind),
             View::Compact { main, .. } => Some(main),
+            View::Step { .. } => Some(Kind::Ai),
             View::Bar { music, ai, .. } => {
                 let edge = match self.camera.filter(|_| self.split()) {
                     // Split, the middle of the camera parts the two.
@@ -2210,10 +2449,18 @@ impl App {
         if what == Pointer::Down && kind == Kind::Todo && self.views.todo.as_ref().is_some_and(Todo::striking) {
             self.start(Timer::Cross, CROSSED);
         }
+        if what == Pointer::Down && kind == Kind::Todo {
+            self.plan()?;
+        }
+        if kind == Kind::Clips {
+            self.clip_wanted();
+        }
         Ok(used)
     }
 
     fn down(&mut self, x: f32, y: f32) -> Result<()> {
+        // Nothing can be dragged still when the button goes down.
+        self.dragging = false;
         self.pressed = true;
         self.pull = Pull::default();
         if !matches!(self.state.view(), View::Expanded(_)) {
@@ -2240,6 +2487,9 @@ impl App {
         self.spent = self.offer(Pointer::Down, x, y)?;
         self.press = os::pointer().filter(|_| !self.spent);
         self.focus_changed();
+        if let Some((id, done)) = self.views.reminder.as_mut().and_then(Reminder::take) {
+            return self.reminded(id, done);
+        }
         let link = self.views.call.as_mut().and_then(Call::take);
         let link = link.or_else(|| self.views.update.as_mut().and_then(|v| v.take()));
         if let Some(pick) = link.or_else(|| self.views.menu.as_mut().and_then(Menu::take)) {
@@ -2253,6 +2503,9 @@ impl App {
     }
 
     fn moved(&mut self, x: f32, y: f32) -> Result<()> {
+        if self.dragging {
+            return Ok(());
+        }
         if let (Some(from), Some(at)) = (self.press, os::pointer()) {
             let by = |a: i32, b: i32| (a - b) as f32 / self.ui.scale;
             self.pull.drag((by(from.0, at.0), by(from.1, at.1)), Instant::now());
@@ -2262,6 +2515,11 @@ impl App {
         // Settings light up the row under the pointer.
         if self.pressed || self.state.view() == View::Expanded(Kind::Menu) {
             self.offer(Pointer::Move, x, y)?;
+            if self.dragging {
+                // The island makes way for where it is dropped.
+                self.unpress()?;
+                return self.left_island();
+            }
         }
         // Closing brings the bar back under a pointer that did not move.
         let at = os::pointer();
@@ -2363,7 +2621,9 @@ impl App {
         self.stop(Timer::Open);
         if let Some(view) = &mut self.views.ai {
             view.drop_asks();
+            view.hush();
         }
+        let told = matches!(self.state.view(), View::Step { .. });
         if matches!(self.state.view(), View::Expanded(_)) {
             self.state.close();
             self.parked = os::pointer();
@@ -2371,6 +2631,8 @@ impl App {
             self.start(Timer::Close, CALLED);
         } else if self.state.peeking() {
             self.state.peek(false);
+        } else if told && self.state.away() {
+            // Only the line was there, so it is all that goes.
         } else {
             self.state.hide();
         }
@@ -2419,10 +2681,13 @@ impl App {
     }
 
     fn up(&mut self, x: f32, y: f32) -> Result<()> {
+        if self.dragging {
+            return Ok(());
+        }
         let asked = self.views.ai.as_ref().is_some_and(Ai::has_asks);
         self.offer(Pointer::Up, x, y)?;
         // Of whichever view, as another one may be on show by now.
-        for kind in [Kind::Music, Kind::Ai, Kind::Focus, Kind::Todo, Kind::Call, Kind::Plugin] {
+        for kind in [Kind::Music, Kind::Ai, Kind::Focus, Kind::Todo, Kind::Calendar, Kind::Clips, Kind::Call, Kind::Plugin] {
             if let Some(bead) = self.views.get(kind).and_then(|a| a.bead()) {
                 bead.let_go(&self.ui)?;
             }
@@ -2539,9 +2804,12 @@ impl App {
             self.stop(Timer::Cross);
             if let Some(view) = &mut self.views.todo {
                 if view.finish(&self.ui)? {
+                    self.plan()?;
                     self.refresh()?;
                 }
             }
+        } else if id == Timer::Clips as usize {
+            sources::clips::look();
         } else if id == Timer::Open as usize {
             self.open_now()?;
         } else if id == Timer::Close as usize {
@@ -2571,6 +2839,8 @@ impl App {
                 self.trimming = true;
             }
             self.look()?;
+        } else if id == Timer::Remind as usize {
+            self.remind()?;
         } else if id == Timer::Clock as usize {
             self.clock();
             self.refresh()?;
@@ -2594,6 +2864,12 @@ impl App {
             self.asked()?;
         } else if id == Timer::Desks as usize {
             self.desks()?;
+        } else if id == Timer::Step as usize {
+            self.stop(Timer::Step);
+            if let Some(view) = &mut self.views.ai {
+                view.tell_on(&self.ui)?;
+            }
+            self.refresh()?;
         } else if id == Timer::Alert as usize {
             // While being read or waiting for an answer, look again shortly.
             if self.hover || self.typing() || self.views.ai.as_ref().is_some_and(Ai::has_asks) {
@@ -2613,9 +2889,17 @@ impl App {
             if let Some(view) = &mut self.views.todo {
                 view.roll(&self.ui)?;
             }
+            if let Some(view) = &mut self.views.calendar {
+                view.roll(&self.ui)?;
+            }
             self.battery = power::read().map(power::Reading::level);
             self.refresh()?;
             if id == Timer::Minute as usize {
+                // After sleep, or when the clock was set, the timer is wrong.
+                if let Some(view) = &mut self.views.todo {
+                    view.renew();
+                }
+                self.remind()?;
                 self.look_for_updates()?;
                 self.save_memory();
             }
@@ -2652,6 +2936,10 @@ impl App {
             self.later.push(Kind::Connect);
         }
         self.mind.stir(Instant::now());
+        // It comes before what a tool is doing, which is old news afterwards.
+        if let Some(view) = &mut self.views.ai {
+            view.hush();
+        }
         self.state.alert(kind);
         self.start(Timer::Alert, match kind {
             Kind::Status if self.views.status.as_ref().is_some_and(StatusView::is_github) => ALERT,
@@ -2661,6 +2949,7 @@ impl App {
                 OFFER
             }
             Kind::Connect => CONNECT,
+            Kind::Reminder => REMIND,
             Kind::Pet => visit::STAYS,
             _ => ALERT,
         });
