@@ -122,6 +122,8 @@ pub struct Config {
     pub active_custom: Option<String>,
     /// Take the island outline and light colour from the playing song's album cover.
     pub cover_colours: bool,
+    /// Subtly tint the island background using the playing song's album cover.
+    pub cover_tint: bool,
     /// Hangs from the edge of the screen instead of floating below it.
     pub notch: bool,
     /// In the notch style on a Mac with a camera housing, the closed bar has a
@@ -266,7 +268,7 @@ fn take_over(old: &Path, new: &Path) -> std::io::Result<()> {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { theme: Theme::default(), active_custom: None, cover_colours: false, notch: false, notch_split: false, split_long: false, settings_black: 100, fullscreen: false,
+        Self { theme: Theme::default(), active_custom: None, cover_colours: false, cover_tint: false, notch: false, notch_split: false, split_long: false, settings_black: 100, fullscreen: false,
             // A Mac keeps the island below the camera or the menu bar, where an
             // app window is nearly always under it.
             hide: if cfg!(target_os = "macos") { Hide::Off } else { Hide::Apps }, edge: true, alerts: true, motion: Motion::Windows, stretchy: true, single: true, power: true, devices: true, low: 20, memory: Memory::Open, pet: None, pet_names: vec![], visits: true, visit_minutes: 45, visit_done: false, visit_notice: false,
@@ -535,6 +537,7 @@ impl Config {
                 "theme_ribbon" => c.theme.ribbon = on,
                 "theme_angel" => c.theme.angel = on,
                 "cover_colours" => c.cover_colours = on,
+                "cover_tint" => c.cover_tint = on,
                 "theme_kit" => c.theme.kit = Kit::ALL.into_iter().find(|k| kit_name(*k) == value),
                 "notch" => c.notch = on,
                 "notch_split" => c.notch_split = on,
@@ -694,6 +697,8 @@ impl Config {
              theme_angel = {}\n\
              # Take the outline and light colour from the playing song's album cover.\n\
              cover_colours = {}\n\
+             # Subtly tint the island background using the playing song's album cover.\n\
+             cover_tint = {}\n\
              # Size of the corners, and their style: round, cut, slash, backslash, sharp, hex or bracket.\n\
              theme_corners = {}\n\
              theme_corner_style = {}\n\
@@ -747,7 +752,7 @@ impl Config {
                 Back::Glass => "glass",
                 Back::Picture => "picture",
             },
-            hex(t.tint), t.cover, t.blur, t.vivid, t.edge, t.shine, hex(t.line), t.pen, yes(t.snow), yes(t.tree), yes(t.ribbon), yes(t.angel), yes(self.cover_colours), t.round, corner_name(t.corner),
+            hex(t.tint), t.cover, t.blur, t.vivid, t.edge, t.shine, hex(t.line), t.pen, yes(t.snow), yes(t.tree), yes(t.ribbon), yes(t.angel), yes(self.cover_colours), yes(self.cover_tint), t.round, corner_name(t.corner),
             t.kit.map_or("", kit_name),
             t.kept.map_or(String::new(), |(corner, size)| format!("{} {size}", corner_name(corner))),
             pictures,
@@ -1289,7 +1294,7 @@ fn look_text((name, (thing, tone)): &(String, (Thing, Tone))) -> String {
 
 fn valid_value(key: &str, value: &str) -> bool {
     const BOOLS: &[&str] = &[
-        "theme_snow", "theme_tree", "cover_colours", "notch", "notch_split", "split_long", "show_in_fullscreen", "stretchy", "swipe_moves_one",
+        "theme_snow", "theme_tree", "cover_colours", "cover_tint", "notch", "notch_split", "split_long", "show_in_fullscreen", "stretchy", "swipe_moves_one",
         "top_edge", "alerts_while_hidden", "power_alerts", "bluetooth_alerts", "hide_when_idle", "wide", "lyrics", "lyrics_beside",
         "replies", "private", "connect_ai_tool", "logged_ai_tool", "third_ai_tool", "third_ai_tool_commands", "usage",
         "start_with_windows", "usage_percent", "calls", "voice_chat_offered", "pause_music_on_break", "focus_on_island",
@@ -1370,6 +1375,7 @@ mod tests {
             },
             active_custom: Some("ct-42".into()),
             cover_colours: true,
+            cover_tint: true,
             notch: true,
             notch_split: true,
             split_long: true,
@@ -2443,5 +2449,44 @@ mod tests {
         let mut invalid = saved.replace("cover_colours = yes", "cover_colours = maybe");
         invalid.push('\n');
         assert!(!Config::parse(&invalid).cover_colours);
+    }
+
+    #[test]
+    fn cover_tint_defaults_off_persists_independently_and_preserves_theme_tint() {
+        let mut cfg = Config::default();
+        assert!(!cfg.cover_tint);
+        cfg.theme.tint = [10, 18, 48];
+        cfg.theme.line = [12, 34, 56];
+
+        let text = cfg.text();
+        assert!(text.contains("cover_tint = no\n"));
+        assert!(text.contains("theme_colour = #0a1230\n"));
+        assert!(text.contains("theme_line_colour = #0c2238\n"));
+
+        // Persists independently while cover_colours remains disabled.
+        cfg.cover_tint = true;
+        let saved = cfg.text();
+        assert!(saved.contains("cover_colours = no\n"));
+        assert!(saved.contains("cover_tint = yes\n"));
+        assert!(saved.contains("theme_colour = #0a1230\n"));
+        assert!(saved.contains("theme_line_colour = #0c2238\n"));
+
+        let parsed = Config::parse(&saved);
+        assert!(!parsed.cover_colours);
+        assert!(parsed.cover_tint);
+        assert_eq!(parsed.theme.tint, [10, 18, 48]);
+        assert_eq!(parsed.theme.line, [12, 34, 56]);
+
+        // Existing config files without cover_tint default to false.
+        let legacy: String = saved.lines().filter(|l| !l.starts_with("cover_tint =")).collect::<Vec<_>>().join("\n") + "\n";
+        assert!(!Config::parse(&legacy).cover_tint);
+
+        // Invalid boolean value is rejected by validation and leaves the setting off.
+        assert!(!valid_value("cover_tint", "maybe"));
+        assert!(valid_value("cover_tint", "yes"));
+        assert!(valid_value("cover_tint", "no"));
+        let mut invalid = saved.replace("cover_tint = yes", "cover_tint = maybe");
+        invalid.push('\n');
+        assert!(!Config::parse(&invalid).cover_tint);
     }
 }

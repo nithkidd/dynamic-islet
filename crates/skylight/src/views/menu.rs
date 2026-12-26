@@ -178,6 +178,8 @@ pub enum Pick {
     Stretchy,
     /// Toggle taking the island outline and light colour from the album cover.
     CoverColours,
+    /// Toggle subtly tinting the island background using the album cover's colours.
+    CoverTint,
     /// Another pet, or none.
     Pet(Option<Animal>),
     Visits,

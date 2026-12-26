@@ -2782,6 +2782,21 @@ fn effective_line(enabled: bool, accent: Option<(f32, f32, f32)>, paper: bool, f
     accent.and_then(|a| crate::theme::cover_line(a, paper)).unwrap_or(fallback)
 }
 
+/// Resolves the runtime background tint colour without mutating the saved theme.
+/// Background tint only applies when both `cover_colours` and `cover_tint` are enabled.
+fn effective_tint(
+    cover_colours: bool,
+    cover_tint: bool,
+    accent: Option<(f32, f32, f32)>,
+    paper: bool,
+    fallback: [u8; 3],
+) -> [u8; 3] {
+    if !cover_colours || !cover_tint {
+        return fallback;
+    }
+    accent.and_then(|a| crate::theme::cover_tint(a, fallback, paper)).unwrap_or(fallback)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FavOutcome {
     Ignore,
@@ -3191,5 +3206,56 @@ mod tests {
         let grey = media::Track::sample(true, art((1.0, 1.0, 1.0)));
         assert_eq!(cover.on_track(Some(&grey)), (true, CoverTimer::Stop));
         assert_eq!(effective_line(true, cover.accent, false, theme_line), theme_line);
+    }
+
+    #[test]
+    fn cover_tint_respects_flags_pause_grace_and_fallbacks() {
+        let theme_line = [25, 120, 220];
+        let theme_tint = [0, 0, 0];
+        let art = |accent| Some(Arc::new(media::Art { pixels: vec![0; 4], side: 1, accent }));
+        let red_accent = (0.95, 0.20, 0.25);
+        let blue_accent = (0.20, 0.60, 0.95);
+        let mut cover = CoverState::default();
+
+        // Playing red song: background tint follows cover only when both flags are enabled.
+        let song_red = media::Track::sample(true, art(red_accent));
+        assert_eq!(cover.on_track(Some(&song_red)), (true, CoverTimer::Stop));
+        let red_tint = crate::theme::cover_tint(red_accent, theme_tint, false).unwrap();
+        assert_ne!(red_tint, theme_tint);
+        // Background tint off: border still updates, background stays at theme base.
+        assert_eq!(effective_line(true, cover.accent, false, theme_line), [242, 51, 64]);
+        assert_eq!(effective_tint(true, false, cover.accent, false, theme_tint), theme_tint);
+        // Master dynamic colours off: neither border nor background tint applies.
+        assert_eq!(effective_line(false, cover.accent, false, theme_line), theme_line);
+        assert_eq!(effective_tint(false, true, cover.accent, false, theme_tint), theme_tint);
+        // Both enabled: border and background tint both update.
+        assert_eq!(effective_tint(true, true, cover.accent, false, theme_tint), red_tint);
+
+        // Brief pause holds previous tint; next track transitions directly to new tint.
+        let paused_red = media::Track::sample(false, art(red_accent));
+        assert_eq!(cover.on_track(Some(&paused_red)), (false, CoverTimer::Start));
+        assert_eq!(effective_tint(true, true, cover.accent, false, theme_tint), red_tint);
+        let song_blue = media::Track::sample(true, art(blue_accent));
+        assert_eq!(cover.on_track(Some(&song_blue)), (true, CoverTimer::Stop));
+        let blue_tint = crate::theme::cover_tint(blue_accent, theme_tint, false).unwrap();
+        assert_eq!(effective_tint(true, true, cover.accent, false, theme_tint), blue_tint);
+
+        // Grace expiry restores theme background.
+        let paused_blue = media::Track::sample(false, art(blue_accent));
+        assert_eq!(cover.on_track(Some(&paused_blue)), (false, CoverTimer::Start));
+        assert!(cover.on_grace_expired());
+        assert_eq!(effective_tint(true, true, cover.accent, false, theme_tint), theme_tint);
+
+        // Missing artwork, stopped player (None), and greyscale/invalid covers restore theme background.
+        assert_eq!(cover.on_track(Some(&song_red)), (true, CoverTimer::Stop));
+        assert_eq!(cover.on_track(Some(&media::Track::sample(true, None))), (true, CoverTimer::Stop));
+        assert_eq!(effective_tint(true, true, cover.accent, false, theme_tint), theme_tint);
+
+        assert_eq!(cover.on_track(Some(&song_red)), (true, CoverTimer::Stop));
+        assert_eq!(cover.on_track(None), (true, CoverTimer::Stop));
+        assert_eq!(effective_tint(true, true, cover.accent, false, theme_tint), theme_tint);
+
+        assert_eq!(cover.on_track(Some(&media::Track::sample(true, art((0.5, 0.5, 0.5))))), (true, CoverTimer::Stop));
+        assert_eq!(effective_tint(true, true, cover.accent, false, theme_tint), theme_tint);
     }
 }

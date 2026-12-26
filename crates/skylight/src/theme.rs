@@ -307,6 +307,22 @@ pub fn cover_line(of: (f32, f32, f32), paper: bool) -> Option<[u8; 3]> {
     Some([byte(adjusted.0), byte(adjusted.1), byte(adjusted.2)])
 }
 
+/// Subtle blend strength for dynamic album-cover background tinting.
+/// Kept conservative so dark themes stay rich, paper themes stay soft,
+/// and text/artwork remain the clear visual focus.
+const COVER_TINT_DARK: f32 = 0.11;
+const COVER_TINT_PAPER: f32 = 0.07;
+
+/// Blends a subtle amount of the cover's validated accent colour into `base`.
+/// Returns `None` when the cover carries no valid colour (white, black,
+/// greyscale, very low saturation, or non-finite values).
+pub fn cover_tint(of: (f32, f32, f32), base: [u8; 3], paper: bool) -> Option<[u8; 3]> {
+    let accent = cover_line(of, paper)?;
+    let mix = if paper { COVER_TINT_PAPER } else { COVER_TINT_DARK };
+    let blend = |b: u8, a: u8| (b as f32 + (a as f32 - b as f32) * mix).round().clamp(0.0, 255.0) as u8;
+    Some([blend(base[0], accent[0]), blend(base[1], accent[1]), blend(base[2], accent[2])])
+}
+
 pub struct Preset {
     pub name: &'static str,
     pub back: Back,
@@ -660,6 +676,50 @@ mod tests {
         ] {
             assert_eq!(cover_line(none_case, false), None, "{none_case:?}");
             assert_eq!(cover_line(none_case, true), None, "{none_case:?} (paper)");
+            assert_eq!(cover_tint(none_case, [0, 0, 0], false), None, "tint {none_case:?}");
+            assert_eq!(cover_tint(none_case, PAPER, true), None, "paper tint {none_case:?}");
+        }
+    }
+
+    #[test]
+    fn cover_tint_is_subtle_preserves_readability_and_falls_back() {
+        let lum_of = |c: [u8; 3]| relative_luminance(rgb(c));
+        let samples = [
+            (0.95, 0.18, 0.18), // red
+            (0.18, 0.45, 0.95), // blue
+            (0.15, 0.85, 0.40), // green
+            (0.65, 0.20, 0.95), // purple
+            (0.95, 0.55, 0.15), // orange
+            (0.95, 0.95, 0.15), // bright yellow
+        ];
+
+        // Dark themes receive a subtle undertone while keeping strong white-text contrast.
+        for base in [[0, 0, 0], [30, 30, 33], [10, 18, 48]] {
+            for sample in samples {
+                let tinted = cover_tint(sample, base, false).unwrap();
+                assert_ne!(tinted, base, "tint should be visible on {base:?} for {sample:?}");
+                let max_delta = base.iter().zip(tinted.iter()).map(|(b, t)| b.abs_diff(*t)).max().unwrap();
+                assert!(max_delta <= 30, "dark tint too strong: {base:?} -> {tinted:?} (max_delta={max_delta})");
+                assert!(contrast_ratio(1.0, lum_of(tinted)) >= 12.0, "white text contrast too low on {tinted:?}");
+            }
+        }
+
+        // Paper themes (Ribbon, Angel) stay soft, keep Angel's light() threshold, and keep dark text crisp.
+        let dark_text_lum = lum_of([32, 32, 32]);
+        for sample in samples {
+            let tinted = cover_tint(sample, PAPER, true).unwrap();
+            assert_ne!(tinted, PAPER, "paper tint should be visible for {sample:?}");
+            let max_delta = PAPER.iter().zip(tinted.iter()).map(|(b, t)| b.abs_diff(*t)).max().unwrap();
+            assert!(max_delta <= 20, "paper tint too strong: {PAPER:?} -> {tinted:?} (max_delta={max_delta})");
+            let sum = (tinted[0] as f32 + tinted[1] as f32 + tinted[2] as f32) / 255.0;
+            assert!(sum >= 2.4, "Angel light() threshold violated for {sample:?} -> {tinted:?} (sum={sum})");
+            assert!(contrast_ratio(lum_of(tinted), dark_text_lum) >= 12.0, "dark text contrast too low on {tinted:?}");
+        }
+
+        // Invalid, greyscale, white, black, and low-saturation covers return None.
+        for none_case in [(1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (0.5, 0.5, 0.5), (0.92, 0.90, 0.90), (f32::NAN, 0.2, 0.3)] {
+            assert_eq!(cover_tint(none_case, [0, 0, 0], false), None);
+            assert_eq!(cover_tint(none_case, PAPER, true), None);
         }
     }
 }

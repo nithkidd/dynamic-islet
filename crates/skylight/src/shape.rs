@@ -134,8 +134,10 @@ struct Paint {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LineState {
     line: [u8; 3],
+    tint: [u8; 3],
     edge: u32,
     shine: u32,
+    cover: u32,
     apple: bool,
 }
 
@@ -345,7 +347,7 @@ impl Shape {
     }
 
     /// Takes on a look. Small changes happen in place, so sliders stay smooth.
-    pub fn dress(&mut self, ui: &Ui, theme: &Theme, notch: bool, under: Under) -> Result<()> {
+    pub fn dress(&mut self, ui: &Ui, theme: &Theme, fill: [u8; 3], notch: bool, under: Under) -> Result<()> {
         self.place.InsertScalar(&"up".into(), if notch { ABOVE * ui.scale } else { 0.0 })?;
         self.place.InsertScalar(&"round".into(), theme.round as f32 * ui.scale)?;
         self.corners = (theme.round as f32, theme.round as f32);
@@ -378,16 +380,16 @@ impl Shape {
             self.fall(ui)?;
         }
         match &self.paint {
-            Some(paint) => paint.tune(ui, theme, false),
+            Some(paint) => paint.tune(ui, theme, fill, false),
             None => Ok(()),
         }
     }
 
-    /// Updates only the outline and light colour in place, optionally fading
-    /// over when animations are enabled.
-    pub fn set_line(&self, ui: &Ui, theme: &Theme, animate: bool) -> Result<()> {
+    /// Updates only the outline, light colour, and optional cover background tint
+    /// in place, optionally fading over when animations are enabled.
+    pub fn set_line(&self, ui: &Ui, theme: &Theme, fill: [u8; 3], animate: bool) -> Result<()> {
         match &self.paint {
-            Some(paint) => paint.tune_line(ui, theme, animate),
+            Some(paint) => paint.tune_line(ui, theme, fill, animate),
             None => Ok(()),
         }
     }
@@ -858,14 +860,10 @@ impl Paint {
         Ok(())
     }
 
-    fn tune(&self, ui: &Ui, theme: &Theme, animate: bool) -> Result<()> {
+    fn tune(&self, ui: &Ui, theme: &Theme, fill: [u8; 3], animate: bool) -> Result<()> {
         // The outline and shine go lightly over Apple's glass, so that its own rim
         // shows. A part squared is lighter, and can still be turned all the way up.
         let apple = self.back == Back::Glass && apple_glass();
-        let cover = if self.back == Back::Solid { 1.0 } else { theme.cover as f32 / 100.0 };
-        for brush in &self.tints {
-            brush.SetColor(color(rgb(theme.tint), cover))?;
-        }
         if let Some(haze) = &self.haze {
             let set = haze.Properties()?;
             set.InsertScalar(&blur::AMOUNT.into(), theme.blur as f32 * ui.scale)?;
@@ -887,18 +885,30 @@ impl Paint {
         if let Some(angel) = &self.angel {
             angel.recolour_fill(ui, theme.tint)?;
         }
-        self.tune_line(ui, theme, animate)
+        self.tune_line(ui, theme, fill, animate)
     }
 
-    fn tune_line(&self, ui: &Ui, theme: &Theme, animate: bool) -> Result<()> {
+    fn tune_line(&self, ui: &Ui, theme: &Theme, fill: [u8; 3], animate: bool) -> Result<()> {
         let apple = self.back == Back::Glass && apple_glass();
-        let next = LineState { line: theme.line, edge: theme.edge, shine: theme.shine, apple };
+        let next = LineState { line: theme.line, tint: fill, edge: theme.edge, shine: theme.shine, cover: theme.cover, apple };
         let prev = self.line_state.replace(Some(next));
         if prev == Some(next) {
             return Ok(());
         }
         let fade = should_fade_line(prev, next, animate, ui.motion);
         let fade_ms = fade.then_some(LINE_FADE_MS);
+        let tint_changed = prev.is_none_or(|p| p.tint != next.tint || p.cover != next.cover);
+        let line_changed = prev.is_none_or(|p| p.line != next.line || (p.edge, p.shine, p.apple) != (next.edge, next.shine, next.apple));
+        if tint_changed {
+            let cover = if self.back == Back::Solid { 1.0 } else { theme.cover as f32 / 100.0 };
+            let tint = rgb(fill);
+            for brush in &self.tints {
+                paint_brush(ui, brush, tint, cover, fade)?;
+            }
+        }
+        if !line_changed {
+            return Ok(());
+        }
         if let Some(ribbon) = &self.ribbon {
             ribbon.recolour(ui, theme.line, fade_ms)?;
         }
@@ -936,10 +946,15 @@ impl Paint {
     }
 }
 
-/// Animates only when the line colour itself changed while motion is enabled
-/// and edge/shine/glass parameters stayed constant.
+/// Animates only when the line or background tint colour changed while motion
+/// is enabled and edge/shine/cover/glass parameters stayed constant.
 fn should_fade_line(prev: Option<LineState>, next: LineState, animate: bool, motion: bool) -> bool {
-    animate && motion && prev.is_some_and(|p| p.line != next.line && (p.edge, p.shine, p.apple) == (next.edge, next.shine, next.apple))
+    animate
+        && motion
+        && prev.is_some_and(|p| {
+            (p.line != next.line || p.tint != next.tint)
+                && (p.edge, p.shine, p.cover, p.apple) == (next.edge, next.shine, next.cover, next.apple)
+        })
 }
 
 fn paint_stop(ui: &Ui, stop: &CompositionColorGradientStop, rgb: (f32, f32, f32), alpha: f32, fade: bool) -> Result<()> {
@@ -974,20 +989,30 @@ mod tests {
 
     #[test]
     fn should_fade_line_only_animates_colour_changes_with_motion() {
-        let white = LineState { line: [255, 255, 255], edge: 40, shine: 20, apple: false };
-        let red = LineState { line: [242, 51, 51], edge: 40, shine: 20, apple: false };
-        let stronger = LineState { line: [242, 51, 51], edge: 65, shine: 20, apple: false };
+        let white = LineState { line: [255, 255, 255], tint: [0, 0, 0], edge: 40, shine: 20, cover: 100, apple: false };
+        let red = LineState { line: [242, 51, 51], tint: [0, 0, 0], edge: 40, shine: 20, cover: 100, apple: false };
+        let red_tinted = LineState { line: [242, 51, 51], tint: [27, 6, 6], edge: 40, shine: 20, cover: 100, apple: false };
+        let blue_tinted = LineState { line: [51, 153, 242], tint: [6, 17, 27], edge: 40, shine: 20, cover: 100, apple: false };
+        let stronger = LineState { line: [242, 51, 51], tint: [0, 0, 0], edge: 65, shine: 20, cover: 100, apple: false };
+        let covered = LineState { line: [242, 51, 51], tint: [27, 6, 6], edge: 40, shine: 20, cover: 60, apple: false };
         // First apply never fades from an uninitialized brush.
         assert!(!should_fade_line(None, red, true, true));
         // Song change with motion enabled fades smoothly.
         assert!(should_fade_line(Some(white), red, true, true));
+        // Background tint toggling on/off fades smoothly.
+        assert!(should_fade_line(Some(red), red_tinted, true, true));
+        // Song change with both outline and background tint fades together.
+        assert!(should_fade_line(Some(red_tinted), blue_tinted, true, true));
         // Animations disabled snaps immediately.
         assert!(!should_fade_line(Some(white), red, true, false));
+        assert!(!should_fade_line(Some(red_tinted), blue_tinted, true, false));
         // Explicit non-animated update snaps immediately.
         assert!(!should_fade_line(Some(white), red, false, true));
         // Identical state never restarts an animation.
         assert!(!should_fade_line(Some(red), red, true, true));
-        // Edge/shine slider changes snap immediately.
+        assert!(!should_fade_line(Some(red_tinted), red_tinted, true, true));
+        // Edge/shine/cover slider changes snap immediately.
         assert!(!should_fade_line(Some(white), stronger, true, true));
+        assert!(!should_fade_line(Some(red_tinted), covered, true, true));
     }
 }
